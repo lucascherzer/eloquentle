@@ -1,10 +1,11 @@
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    cursor,
+    event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use eloquentle::{
-    filter::{Filter, get_best_first_guess},
+    filter::{Filter, best_first_guess},
     info::Info,
 };
 use ratatui::{
@@ -13,14 +14,30 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Widget, Wrap},
 };
 use std::{
     collections::HashSet,
     error::Error,
-    io,
+    io, panic,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, Instant},
 };
+
+/// Spinner frames shown in the guess pane title while a recommendation is
+/// being computed.
+const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// How often the screen is redrawn while the loading animation is running.
+const ANIMATION_TICK: Duration = Duration::from_millis(80);
+/// How long status messages stay in the help bar.
+const MESSAGE_DURATION: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageKind {
+    Info,
+    Error,
+}
 
 enum AppState {
     Running,
@@ -38,13 +55,12 @@ struct App {
     best_guess: String, // Added for tracking best guess in knowledge pane
     turn: usize,
     feedback_input: String,
-    loading_idx: usize,
-    loading_frames: Vec<char>,
-    loading_bar_pos: usize,
-    loading_bar_direction: i8,
-    loading_last_update: Instant,
-    error_message: Option<String>,
-    error_time: Option<Instant>,
+    /// Receives the result of the background recommendation search. Dropping
+    /// it (e.g. on reset) discards a stale result.
+    recommendation: Option<Receiver<(String, f64)>>,
+    loading_started: Instant,
+    /// Status message shown in the help bar, with its kind and when it was set.
+    message: Option<(String, MessageKind, Instant)>,
     history: Vec<(String, String, f64)>, // (guess, feedback, info_gain)
     current_entropy: f64,
     quit: bool,
@@ -57,23 +73,20 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let first_guess = get_best_first_guess().to_string();
+        let filter = Filter::default();
+        let (first_guess, entropy) = best_first_guess(filter.uses_solution_words_only());
         Self {
             state: AppState::Running,
-            filter: Filter::default(),
-            current_guess: first_guess.clone(),
-            best_guess: first_guess,
+            filter,
+            current_guess: first_guess.to_string(),
+            best_guess: first_guess.to_string(),
             turn: 1,
             feedback_input: String::new(),
-            loading_idx: 0,
-            loading_frames: vec!['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'],
-            loading_bar_pos: 0,
-            loading_bar_direction: 1,
-            loading_last_update: Instant::now(),
-            error_message: None,
-            error_time: None,
+            recommendation: None,
+            loading_started: Instant::now(),
+            message: None,
             history: Vec::new(),
-            current_entropy: 5.87, // Hardcoded for first guess
+            current_entropy: entropy,
             quit: false,
             manual_input_buffer: String::new(),
             manual_word: String::new(),
@@ -84,54 +97,95 @@ impl App {
 
     fn reset(&mut self) {
         let use_solution_words = self.filter.uses_solution_words_only();
-        if use_solution_words {
-            self.filter = Filter::new_with_solution_words();
-        } else {
-            self.filter = Filter::default();
-        }
-        let first_guess = get_best_first_guess().to_string();
-        self.current_guess = first_guess.clone();
-        self.best_guess = first_guess;
+        let mut filter = Filter::default();
+        filter.set_use_solution_words_only(use_solution_words);
+        self.filter = filter;
+
+        let (first_guess, entropy) = best_first_guess(use_solution_words);
+        self.current_guess = first_guess.to_string();
+        self.best_guess = first_guess.to_string();
+        self.current_entropy = entropy;
+        // Dropping the receiver discards any search still in flight.
+        self.recommendation = None;
         self.turn = 1;
         self.feedback_input.clear();
         self.state = AppState::Running;
-        self.current_entropy = 5.87; // Hardcoded for first guess
         self.history = Vec::new();
     }
 
     fn toggle_solution_words(&mut self) {
         let currently_using = self.filter.uses_solution_words_only();
         self.filter.set_use_solution_words_only(!currently_using);
-        self.filter.rebuild_from_info();
+        // The candidate set changed, so the recommendation is stale.
+        self.start_recommendation();
     }
 
-    fn update_loading_animation(&mut self) {
-        if self.loading_last_update.elapsed() > Duration::from_millis(100) {
-            self.loading_idx = (self.loading_idx + 1) % self.loading_frames.len();
+    /// Computes the next recommended guess on a background thread so the UI
+    /// keeps redrawing and reading input while the search runs.
+    fn start_recommendation(&mut self) {
+        self.recommendation = None;
 
-            // Update loading bar position
-            if self.loading_bar_pos == 0 && self.loading_bar_direction == -1 {
-                self.loading_bar_direction = 1;
-            } else if self.loading_bar_pos == 10 && self.loading_bar_direction == 1 {
-                self.loading_bar_direction = -1;
+        match self.filter.get_candidates() {
+            // Nothing to search: the answer is known (or no word fits).
+            [only] => {
+                self.set_guess(only.to_string(), 0.0);
+                self.state = AppState::Running;
             }
-            self.loading_bar_pos =
-                ((self.loading_bar_pos as i8) + self.loading_bar_direction) as usize;
-
-            self.loading_last_update = Instant::now();
+            [] => self.state = AppState::Running,
+            _ => {
+                let filter = self.filter.clone();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    // The receiver may be gone if the user reset meanwhile.
+                    let _ = tx.send(filter.recommend_guess());
+                });
+                self.recommendation = Some(rx);
+                self.loading_started = Instant::now();
+                self.state = AppState::Loading;
+            }
         }
+    }
+
+    /// Applies a finished background search, if any. Returns true if the app
+    /// state changed.
+    fn poll_recommendation(&mut self) -> bool {
+        let Some(rx) = &self.recommendation else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((guess, entropy)) => {
+                self.set_guess(guess, entropy);
+                self.recommendation = None;
+                self.state = AppState::Running;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.recommendation = None;
+                self.state = AppState::Running;
+                self.show_error("Failed to compute a recommendation".to_string());
+                true
+            }
+        }
+    }
+
+    fn set_guess(&mut self, guess: String, entropy: f64) {
+        self.current_guess = guess.clone();
+        self.best_guess = guess;
+        self.current_entropy = entropy;
     }
 
     fn submit_feedback(&mut self) -> Result<(), String> {
         if self.feedback_input.len() != 5 {
             return Err("Feedback must be exactly 5 characters".to_string());
         }
+        if self.filter.remaining_count() == 0 {
+            return Err("No candidates left - press r to reset".to_string());
+        }
 
         let info_set = process_feedback(&self.current_guess, &self.feedback_input)?;
         self.filter.add_info_set(&info_set);
         self.turn += 1;
-
-        self.state = AppState::Loading;
 
         // Save the current guess and feedback to history
         self.history.push((
@@ -139,26 +193,54 @@ impl App {
             self.feedback_input.clone(),
             self.current_entropy,
         ));
-
-        // Enter loading state to calculate the next guess
-        self.state = AppState::Loading;
         self.feedback_input.clear();
 
+        self.start_recommendation();
         Ok(())
     }
 
     fn show_error(&mut self, error: String) {
-        self.error_message = Some(error);
-        self.error_time = Some(Instant::now());
+        self.message = Some((error, MessageKind::Error, Instant::now()));
     }
 
-    fn update_error_state(&mut self) {
-        if let Some(time) = self.error_time
-            && time.elapsed() > Duration::from_secs(3)
+    fn show_info(&mut self, text: String) {
+        self.message = Some((text, MessageKind::Info, Instant::now()));
+    }
+
+    /// Clears the status message once it has been shown long enough. Returns
+    /// true if it was cleared.
+    fn expire_message(&mut self) -> bool {
+        if let Some((_, _, since)) = &self.message
+            && since.elapsed() >= MESSAGE_DURATION
         {
-            self.error_message = None;
-            self.error_time = None;
+            self.message = None;
+            return true;
         }
+        false
+    }
+
+    /// How long the event loop may block waiting for input before something
+    /// on screen needs to change on its own.
+    fn next_wakeup(&self) -> Duration {
+        if let AppState::Loading = self.state {
+            return ANIMATION_TICK;
+        }
+        match &self.message {
+            Some((_, _, since)) => MESSAGE_DURATION.saturating_sub(since.elapsed()),
+            // Nothing animates: wait for input.
+            None => Duration::from_secs(3600),
+        }
+    }
+
+    fn spinner_frame(&self) -> char {
+        let ticks = self.loading_started.elapsed().as_millis() / ANIMATION_TICK.as_millis();
+        SPINNER_FRAMES[ticks as usize % SPINNER_FRAMES.len()]
+    }
+
+    /// Position (0..5) of the bouncing loading block.
+    fn loading_bar_pos(&self) -> usize {
+        let step = (self.loading_started.elapsed().as_millis() / 100) as usize % 8;
+        if step <= 4 { step } else { 8 - step }
     }
 }
 
@@ -379,210 +461,229 @@ fn parse_shorthand_format(_s: &str) -> Option<Info> {
     None
 }
 
+/// Puts the terminal back into its normal state. Safe to call more than once.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // Setup terminal
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
 
-    // Create app state
+    // Restore the terminal before a panic message is printed, otherwise it is
+    // left in raw mode on the alternate screen.
+    let default_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        default_hook(info);
+    }));
+
+    let result = Terminal::new(CrosstermBackend::new(io::stdout()))
+        .map_err(Into::into)
+        .and_then(|mut terminal| run(&mut terminal));
+
+    // Always restore, including when the loop returned an error.
+    restore_terminal();
+    result
+}
+
+fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
+    let mut needs_redraw = true;
 
-    // Main loop
     while !app.quit {
-        terminal.draw(|f| ui(f, &mut app))?;
+        needs_redraw |= app.poll_recommendation();
+        needs_redraw |= app.expire_message();
+        // Keep the loading animation moving.
+        needs_redraw |= matches!(app.state, AppState::Loading);
 
-        // Update loading animation if in loading state
-        if let AppState::Loading = app.state {
-            app.update_loading_animation();
-
-            // Calculate the next guess immediately to prevent hanging
-            if app.loading_idx == 3 {
-                // After a few frames of animation
-                if app.filter.remaining_count() > 1 {
-                    let (guess, entropy) = app.filter.recommend_guess();
-                    app.current_guess = guess.clone();
-                    app.best_guess = guess;
-                    app.current_entropy = entropy;
-                }
-                app.state = AppState::Running;
-            }
+        if needs_redraw {
+            terminal.draw(|f| ui(f, &mut app))?;
+            needs_redraw = false;
         }
 
-        // Update error message if needed
-        app.update_error_state();
-
-        // Handle input
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            match app.state {
-                AppState::Running => match key.code {
-                    KeyCode::Char('q') => app.quit = true,
-                    KeyCode::Char('r') => app.reset(),
-                    KeyCode::Char('s') => app.toggle_solution_words(),
-                    KeyCode::Char('f') => app.state = AppState::GettingFeedback,
-                    KeyCode::Char('m') => app.state = AppState::ManualKnowledgeMenu,
-                    _ => {}
-                },
-                AppState::GettingFeedback => match key.code {
-                    KeyCode::Char(c) => {
-                        if "GYNgyn".contains(c) && app.feedback_input.len() < 5 {
-                            app.feedback_input.push(c.to_ascii_uppercase());
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        app.feedback_input.pop();
-                    }
-                    KeyCode::Enter => {
-                        if let Err(e) = app.submit_feedback() {
-                            app.show_error(e);
-                        }
-                    }
-                    KeyCode::Esc => {
-                        app.feedback_input.clear();
-                        app.state = AppState::Running;
-                    }
-                    _ => {}
-                },
-                AppState::ManualKnowledgeMenu => match key.code {
-                    KeyCode::Char('1') => {
-                        app.manual_input_buffer.clear();
-                        app.state = AppState::ManualDirect;
-                    }
-                    KeyCode::Char('2') => {
-                        app.manual_word.clear();
-                        app.manual_feedback.clear();
-                        app.manual_mode_step = 0;
-                        app.state = AppState::ManualIndirect;
-                    }
-                    KeyCode::Esc => {
-                        app.state = AppState::Running;
-                    }
-                    _ => {}
-                },
-                AppState::ManualDirect => match key.code {
-                    KeyCode::Char(c) => {
-                        // Accept letters, numbers, special chars for Info syntax
-                        if c.is_ascii_alphanumeric() || "(),@!- ".contains(c) {
-                            app.manual_input_buffer.push(c);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        app.manual_input_buffer.pop();
-                    }
-                    KeyCode::Enter => match parse_info_string(&app.manual_input_buffer) {
-                        Ok(info_set) => {
-                            let count = info_set.len();
-                            app.filter.add_info_set(&info_set);
-                            app.show_error(format!("Added {} pieces of knowledge", count));
-                            app.manual_input_buffer.clear();
-                            // Trigger recommendation recomputation
-                            app.loading_idx = 0;
-                            app.state = AppState::Loading;
-                        }
-                        Err(e) => {
-                            app.show_error(e);
-                        }
-                    },
-                    KeyCode::Esc => {
-                        app.manual_input_buffer.clear();
-                        app.state = AppState::Running;
-                    }
-                    _ => {}
-                },
-                AppState::ManualIndirect => match key.code {
-                    KeyCode::Char(c) => {
-                        if app.manual_mode_step == 0 {
-                            // Step 1: collecting word
-                            if c.is_ascii_lowercase() && app.manual_word.len() < 5 {
-                                app.manual_word.push(c);
-                            }
-                        } else {
-                            // Step 2: collecting feedback
-                            if "GYNgyn".contains(c) && app.manual_feedback.len() < 5 {
-                                app.manual_feedback.push(c.to_ascii_uppercase());
-                            }
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        if app.manual_mode_step == 0 {
-                            app.manual_word.pop();
-                        } else {
-                            app.manual_feedback.pop();
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if app.manual_mode_step == 0 {
-                            // Move to step 2 if word is valid
-                            if app.manual_word.len() == 5 {
-                                app.manual_mode_step = 1;
-                            } else {
-                                app.show_error("Word must be exactly 5 letters".to_string());
-                            }
-                        } else {
-                            // Submit feedback
-                            if app.manual_feedback.len() == 5 {
-                                match process_feedback(&app.manual_word, &app.manual_feedback) {
-                                    Ok(info_set) => {
-                                        let count = info_set.len();
-                                        app.filter.add_info_set(&info_set);
-
-                                        // Add to history
-                                        app.history.push((
-                                            app.manual_word.clone(),
-                                            app.manual_feedback.clone(),
-                                            0.0, // No entropy for manual entries
-                                        ));
-
-                                        app.show_error(format!(
-                                            "Added {} pieces of knowledge",
-                                            count
-                                        ));
-                                        app.manual_word.clear();
-                                        app.manual_feedback.clear();
-                                        app.manual_mode_step = 0;
-                                        // Trigger recommendation recomputation
-                                        app.loading_idx = 0;
-                                        app.state = AppState::Loading;
-                                    }
-                                    Err(e) => {
-                                        app.show_error(e);
-                                    }
-                                }
-                            } else {
-                                app.show_error("Feedback must be exactly 5 characters".to_string());
-                            }
-                        }
-                    }
-                    KeyCode::Esc => {
-                        app.manual_word.clear();
-                        app.manual_feedback.clear();
-                        app.manual_mode_step = 0;
-                        app.state = AppState::Running;
-                    }
-                    _ => {}
-                },
-                AppState::Loading => {
-                    // No input processing during loading state
-                }
+        // Block until input arrives or something needs to change on screen.
+        if !event::poll(app.next_wakeup())? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                handle_key(&mut app, key.code);
+                needs_redraw = true;
             }
+            Event::Resize(..) => needs_redraw = true,
+            _ => {}
         }
     }
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
     Ok(())
+}
+
+fn handle_key(app: &mut App, code: KeyCode) {
+    match app.state {
+        AppState::Running => match code {
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('r') => app.reset(),
+            KeyCode::Char('s') => app.toggle_solution_words(),
+            KeyCode::Char('f') => app.state = AppState::GettingFeedback,
+            KeyCode::Char('m') => app.state = AppState::ManualKnowledgeMenu,
+            _ => {}
+        },
+        AppState::GettingFeedback => match code {
+            KeyCode::Char(c) => {
+                if "GYNgyn".contains(c) && app.feedback_input.len() < 5 {
+                    app.feedback_input.push(c.to_ascii_uppercase());
+                }
+            }
+            KeyCode::Backspace => {
+                app.feedback_input.pop();
+            }
+            KeyCode::Enter => {
+                if let Err(e) = app.submit_feedback() {
+                    app.show_error(e);
+                }
+            }
+            KeyCode::Esc => {
+                app.feedback_input.clear();
+                app.state = AppState::Running;
+            }
+            _ => {}
+        },
+        AppState::ManualKnowledgeMenu => match code {
+            KeyCode::Char('1') => {
+                app.manual_input_buffer.clear();
+                app.state = AppState::ManualDirect;
+            }
+            KeyCode::Char('2') => {
+                app.manual_word.clear();
+                app.manual_feedback.clear();
+                app.manual_mode_step = 0;
+                app.state = AppState::ManualIndirect;
+            }
+            KeyCode::Esc => {
+                app.state = AppState::Running;
+            }
+            _ => {}
+        },
+        AppState::ManualDirect => match code {
+            KeyCode::Char(c) => {
+                // Accept letters, numbers, special chars for Info syntax
+                if c.is_ascii_alphanumeric() || "(),@!- ".contains(c) {
+                    app.manual_input_buffer.push(c);
+                }
+            }
+            KeyCode::Backspace => {
+                app.manual_input_buffer.pop();
+            }
+            KeyCode::Enter => match parse_info_string(&app.manual_input_buffer) {
+                Ok(info_set) => {
+                    let count = info_set.len();
+                    app.filter.add_info_set(&info_set);
+                    app.show_info(format!("Added {} pieces of knowledge", count));
+                    app.manual_input_buffer.clear();
+                    app.start_recommendation();
+                }
+                Err(e) => {
+                    app.show_error(e);
+                }
+            },
+            KeyCode::Esc => {
+                app.manual_input_buffer.clear();
+                app.state = AppState::Running;
+            }
+            _ => {}
+        },
+        AppState::ManualIndirect => match code {
+            KeyCode::Char(c) => {
+                if app.manual_mode_step == 0 {
+                    // Step 1: collecting word
+                    if c.is_ascii_lowercase() && app.manual_word.len() < 5 {
+                        app.manual_word.push(c);
+                    }
+                } else {
+                    // Step 2: collecting feedback
+                    if "GYNgyn".contains(c) && app.manual_feedback.len() < 5 {
+                        app.manual_feedback.push(c.to_ascii_uppercase());
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                if app.manual_mode_step == 0 {
+                    app.manual_word.pop();
+                } else {
+                    app.manual_feedback.pop();
+                }
+            }
+            KeyCode::Enter => {
+                if app.manual_mode_step == 0 {
+                    // Move to step 2 if word is valid
+                    if app.manual_word.len() == 5 {
+                        app.manual_mode_step = 1;
+                    } else {
+                        app.show_error("Word must be exactly 5 letters".to_string());
+                    }
+                } else {
+                    // Submit feedback
+                    if app.manual_feedback.len() == 5 {
+                        match process_feedback(&app.manual_word, &app.manual_feedback) {
+                            Ok(info_set) => {
+                                let count = info_set.len();
+                                app.filter.add_info_set(&info_set);
+
+                                // Add to history
+                                app.history.push((
+                                    app.manual_word.clone(),
+                                    app.manual_feedback.clone(),
+                                    0.0, // No entropy for manual entries
+                                ));
+
+                                app.show_info(format!("Added {} pieces of knowledge", count));
+                                app.manual_word.clear();
+                                app.manual_feedback.clear();
+                                app.manual_mode_step = 0;
+                                app.start_recommendation();
+                            }
+                            Err(e) => {
+                                app.show_error(e);
+                            }
+                        }
+                    } else {
+                        app.show_error("Feedback must be exactly 5 characters".to_string());
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                app.manual_word.clear();
+                app.manual_feedback.clear();
+                app.manual_mode_step = 0;
+                app.state = AppState::Running;
+            }
+            _ => {}
+        },
+        // The search runs in the background; only allow actions that don't
+        // depend on the pending guess.
+        AppState::Loading => match code {
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('r') => app.reset(),
+            KeyCode::Char('s') => app.toggle_solution_words(),
+            _ => {}
+        },
+    }
+}
+
+/// Renders `widget` into `area` clipped to `bounds`, skipping it entirely if
+/// nothing is visible. Hand-positioned cells can otherwise land outside the
+/// terminal buffer on small screens, which panics.
+fn render_clipped<W: Widget>(f: &mut ratatui::Frame, widget: W, area: Rect, bounds: Rect) {
+    if !area.intersects(bounds) {
+        return;
+    }
+    let area = area.intersection(bounds);
+    if area.area() > 0 {
+        f.render_widget(widget, area);
+    }
 }
 
 fn ui(f: &mut ratatui::Frame, app: &mut App) {
@@ -595,7 +696,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .constraints(
             [
                 Constraint::Length(3), // Title
-                Constraint::Length(3), // Status bar
+                Constraint::Length(4), // Status bar (two lines inside the border)
                 Constraint::Min(10),   // Main content area
                 Constraint::Length(3), // Input area/Help text
             ]
@@ -650,7 +751,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         })
         .alignment(Alignment::Center);
 
-    f.render_widget(dictionary_indicator, gauge_area);
+    render_clipped(f, dictionary_indicator, gauge_area, inner_area);
 
     let status_text = Paragraph::new(candidates_text)
         .style(Style::default().fg(Color::White))
@@ -663,7 +764,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         height: 1,
     };
 
-    f.render_widget(status_text, status_text_area);
+    render_clipped(f, status_text, status_text_area, inner_area);
 
     // Main content area split into two columns
     let horizontal_chunks = Layout::default()
@@ -674,7 +775,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // Left side: Current guess and feedback input
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(5)].as_ref())
+        // Guess pane: guess row, feedback row and an instruction line.
+        .constraints([Constraint::Length(5), Constraint::Min(5)].as_ref())
         .split(horizontal_chunks[0]);
 
     // Current guess display with very compact layout
@@ -687,7 +789,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     // Add loading spinner to title if in loading state
     if let AppState::Loading = app.state {
-        guess_title = format!("{} {}", guess_title, app.loading_frames[app.loading_idx]);
+        guess_title = format!("{} {}", guess_title, app.spinner_frame());
     }
 
     let guess_block = Block::default()
@@ -706,12 +808,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let inner_area = guess_block.inner(left_chunks[0]);
 
     // Get the current guess text
-    let current_guess_text = if app.filter.remaining_count() == 1 {
-        app.filter.remaining_words()[0].to_string()
-    } else if app.filter.remaining_count() == 0 {
-        "?????".to_string()
+    let current_guess_text = if app.filter.remaining_count() == 0 {
+        "?????"
     } else {
-        app.current_guess.clone()
+        app.current_guess.as_str()
     };
 
     // Create a 2x5 grid for guess and feedback
@@ -733,12 +833,12 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .style(char_style)
             .alignment(Alignment::Center);
 
-        f.render_widget(cell_text, cell);
+        render_clipped(f, cell_text, cell, inner_area);
     }
 
     // If in loading state, show bouncing animation in the bottom row
     if let AppState::Loading = app.state {
-        let loading_pos = app.loading_bar_pos.min(4);
+        let loading_pos = app.loading_bar_pos();
 
         for i in 0..5u16 {
             let cell_x = grid_start_x + (i * cell_width);
@@ -750,11 +850,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 Paragraph::new("░").style(Style::default().fg(Color::DarkGray))
             };
 
-            f.render_widget(cell_text.alignment(Alignment::Center), cell);
+            render_clipped(f, cell_text.alignment(Alignment::Center), cell, inner_area);
         }
     }
     // Otherwise show feedback or empty slots in bottom row
-    else if !app.feedback_input.is_empty() {
+    else if matches!(app.state, AppState::GettingFeedback) || !app.feedback_input.is_empty() {
         for (i, c) in app.feedback_input.chars().enumerate() {
             let cell_x = grid_start_x + (i as u16 * cell_width);
             let cell = Rect::new(cell_x, grid_start_y + 1, cell_width, cell_height);
@@ -770,7 +870,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .style(style)
                 .alignment(Alignment::Center);
 
-            f.render_widget(cell_text, cell);
+            render_clipped(f, cell_text, cell, inner_area);
         }
 
         // Draw empty slots for remaining positions
@@ -782,7 +882,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .style(Style::default().fg(Color::DarkGray))
                 .alignment(Alignment::Center);
 
-            f.render_widget(cell_text, cell);
+            render_clipped(f, cell_text, cell, inner_area);
         }
     }
 
@@ -793,9 +893,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .style(Style::default().fg(Color::Cyan))
             .alignment(Alignment::Center);
 
-        f.render_widget(
+        render_clipped(
+            f,
             instruction,
             Rect::new(inner_area.x, instruction_y, inner_area.width, 1),
+            inner_area,
         );
     }
 
@@ -982,8 +1084,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     f.render_widget(knowledge_paragraph, right_chunks[0]);
 
-    // Sample of remaining words
-    let remaining_words = app.filter.remaining_words();
+    // Sample of remaining words (borrowed; no per-frame copy of the list)
+    let remaining_words = app.filter.get_candidates();
     let sample_count = remaining_words.len().min(10);
 
     let mut sample_text = Vec::new();
@@ -1019,9 +1121,12 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     // Bottom status line with help text or error message
     let mut help_style = Style::default().fg(Color::Gray);
-    let help_text = if let Some(error) = &app.error_message {
-        help_style = Style::default().fg(Color::Red);
-        error.clone()
+    let help_text = if let Some((text, kind, _)) = &app.message {
+        help_style = Style::default().fg(match kind {
+            MessageKind::Error => Color::Red,
+            MessageKind::Info => Color::Green,
+        });
+        text.clone()
     } else {
         match app.state {
             AppState::GettingFeedback => {

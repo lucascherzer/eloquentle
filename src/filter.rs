@@ -1,20 +1,78 @@
 use std::collections::HashSet;
 
+use rayon::prelude::*;
+
 use crate::{
     info::Info,
     words::{SOLUTION_WORDS, WORDS, get_rc_solution_words, get_rc_words},
 };
 
-/// Converts a feedback pattern to a string representation for use as a hash key.
-fn pattern_to_string(pattern: &Pattern) -> String {
-    pattern
+/// Number of distinct feedback patterns (3 states ^ 5 positions).
+const PATTERN_COUNT: usize = 243;
+
+/// Converts a 5-letter word to a fixed-size byte array.
+///
+/// All words in the dictionaries are 5 ASCII letters, so this never needs to
+/// allocate or deal with multi-byte characters.
+#[inline]
+fn word_bytes(word: &str) -> [u8; 5] {
+    word.as_bytes()
+        .try_into()
+        .expect("words must be exactly 5 ASCII letters")
+}
+
+/// Computes the feedback pattern for `guess` against `candidate` and encodes it
+/// as a base-3 number in `0..243` (Absent = 0, Present = 1, Correct = 2).
+///
+/// This is the hot loop of the entropy search, so it works on bytes and avoids
+/// any allocation.
+#[inline]
+fn pattern_code(guess: &[u8; 5], candidate: &[u8; 5]) -> usize {
+    let mut states = [0u8; 5];
+    let mut used = [false; 5];
+
+    for i in 0..5 {
+        if guess[i] == candidate[i] {
+            states[i] = 2;
+            used[i] = true;
+        }
+    }
+
+    for i in 0..5 {
+        if states[i] == 2 {
+            continue;
+        }
+        for j in 0..5 {
+            if !used[j] && guess[i] == candidate[j] {
+                states[i] = 1;
+                used[j] = true;
+                break;
+            }
+        }
+    }
+
+    states
         .iter()
-        .map(|&feedback| match feedback {
-            Feedback::Correct => 'G',
-            Feedback::Present => 'Y',
-            Feedback::Absent => 'N',
+        .fold(0usize, |code, &state| code * 3 + state as usize)
+}
+
+/// Shannon entropy (in bits) of the pattern distribution produced by `guess`
+/// over `candidates`.
+fn entropy_for(guess: &[u8; 5], candidates: &[[u8; 5]]) -> f64 {
+    let mut buckets = [0u32; PATTERN_COUNT];
+    for candidate in candidates {
+        buckets[pattern_code(guess, candidate)] += 1;
+    }
+
+    let total = candidates.len() as f64;
+    buckets
+        .iter()
+        .filter(|&&count| count > 0)
+        .map(|&count| {
+            let p = count as f64 / total;
+            -p * p.log2()
         })
-        .collect()
+        .sum()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,17 +93,30 @@ pub struct Filter {
     use_solution_words_only: bool,
 }
 
-/// Returns the precomputed best first guess based on entropy analysis of the
-/// full word list.
-/// This is used to avoid expensive calculation for the first guess, which is
-/// always the same.
+/// Returns the precomputed best first guess (and its entropy in bits) for the
+/// given candidate set.
+///
+/// The first guess is always the same for a given word list, so it is
+/// precomputed to avoid the full search on startup. Both values were computed
+/// with [`Filter::recommend_guess_from_candidates`], guessing from the full
+/// dictionary.
+pub fn best_first_guess(use_solution_words_only: bool) -> (&'static str, f64) {
+    if use_solution_words_only {
+        SOLUTION_FIRST_GUESS
+    } else {
+        FULL_DICTIONARY_FIRST_GUESS
+    }
+}
+
+/// Precomputed best opening against the solution word list.
+const SOLUTION_FIRST_GUESS: (&str, f64) = ("soare", 5.887_247_169_024_921);
+/// Precomputed best opening against the full dictionary.
+const FULL_DICTIONARY_FIRST_GUESS: (&str, f64) = ("tares", 6.194_052_544_375_444);
+
+/// Returns the precomputed best first guess for the default (solution words
+/// only) mode.
 pub fn get_best_first_guess() -> &'static str {
-    // This word has been precomputed as having the highest entropy
-    // across the entire dictionary
-    // NOTE: Apparently, the NYT has a subset of the wordlist that they choose
-    // the word of the day from. This result does not take that into account,
-    // it takes the whole list of valid words.
-    "salet"
+    best_first_guess(true).0
 }
 
 /// Converts a pattern to a set of Info objects
@@ -82,28 +153,13 @@ pub fn pattern_to_info(pattern: &Pattern, guess: &str) -> HashSet<Info> {
 
 impl Filter {
     pub fn filter_contains(&mut self, c: char) {
-        self.words = self
-            .words
-            .iter()
-            .filter(|i| i.contains(c))
-            .cloned()
-            .collect();
+        self.words.retain(|w| w.contains(c));
     }
     pub fn filter_without(&mut self, c: char) {
-        self.words = self
-            .words
-            .iter()
-            .filter(|i| !i.contains(c))
-            .cloned()
-            .collect();
+        self.words.retain(|w| !w.contains(c));
     }
     pub fn filter_char_at(&mut self, c: char, loc: usize) {
-        self.words = self
-            .words
-            .iter()
-            .filter(|i| i.as_bytes()[loc] == c as u8)
-            .cloned()
-            .collect();
+        self.words.retain(|w| w.as_bytes()[loc] == c as u8);
     }
     /// Recommends the best word to guess next based on information theory
     /// principles. This function calculates the "entropy" of each possible
@@ -117,14 +173,16 @@ impl Filter {
     /// By default, this only considers words from the remaining candidates.
     pub fn recommend_guess(&self) -> (String, f64) {
         // If we're at the start with all words, use the precomputed best guess
-        if self.words.len()
-            == (if self.use_solution_words_only {
-                SOLUTION_WORDS.len()
-            } else {
-                WORDS.len()
-            })
+        if self.info.is_empty()
+            && self.words.len()
+                == (if self.use_solution_words_only {
+                    SOLUTION_WORDS.len()
+                } else {
+                    WORDS.len()
+                })
         {
-            return (get_best_first_guess().to_string(), 5.87); // Hardcoded entropy for first guess
+            let (guess, entropy) = best_first_guess(self.use_solution_words_only);
+            return (guess.to_string(), entropy);
         }
 
         // If only one word remains, return it immediately
@@ -153,26 +211,35 @@ impl Filter {
             );
         }
 
-        // Always use the full dictionary for guesses to maximize information gain
-        let candidate_guesses: Vec<&str> = WORDS.to_vec();
+        // Always use the full dictionary for guesses to maximize information
+        // gain. Candidates are converted to bytes once up front, and guesses
+        // are scored in parallel.
+        let candidates: Vec<[u8; 5]> = self.words.iter().map(|w| word_bytes(w)).collect();
+        let candidate_set: HashSet<&str> = self.words.iter().copied().collect();
 
-        // Get the full candidate list for entropy calculation
-        let candidates_to_check = candidate_guesses;
+        let (best_index, best_score) = WORDS
+            .par_iter()
+            .enumerate()
+            .map(|(index, guess)| (index, entropy_for(&word_bytes(guess), &candidates)))
+            .reduce(
+                || (usize::MAX, f64::NEG_INFINITY),
+                |a, b| {
+                    // Highest entropy wins. On a tie, prefer a word that could
+                    // itself be the answer, then the earliest word, so the
+                    // result is deterministic regardless of thread scheduling.
+                    let key = |(index, score): (usize, f64)| {
+                        let is_candidate =
+                            index != usize::MAX && candidate_set.contains(WORDS[index]);
+                        (score, is_candidate, std::cmp::Reverse(index))
+                    };
+                    match key(a).partial_cmp(&key(b)) {
+                        Some(std::cmp::Ordering::Less) => b,
+                        _ => a,
+                    }
+                },
+            );
 
-        // Track the best guess and its score
-        let mut best_score = 0.0;
-        let mut best_guess = candidates_to_check[0].to_string();
-
-        for &guess in &candidates_to_check {
-            let score = self.calculate_entropy(guess);
-
-            if score > best_score {
-                best_score = score;
-                best_guess = guess.to_string();
-            }
-        }
-
-        (best_guess, best_score)
+        (WORDS[best_index].to_string(), best_score)
     }
 
     /// Calculates the entropy (information gain) for a potential guess.
@@ -215,21 +282,12 @@ impl Filter {
     /// Filters words that don't have the specified character at the given position.
     /// This is useful for the "yellow" feedback in Wordle (right letter, wrong position).
     pub fn filter_not_at(&mut self, c: char, loc: usize) {
-        self.words = self
-            .words
-            .iter()
-            .filter(|i| i.as_bytes()[loc] != c as u8)
-            .cloned()
-            .collect();
+        self.words.retain(|w| w.as_bytes()[loc] != c as u8);
     }
 
     pub fn calculate_entropy(&self, guess: &str) -> f64 {
-        // Map to store frequency of each feedback pattern
-        let mut pattern_frequencies = std::collections::HashMap::new();
-        let total_candidates = self.words.len();
-
         // Early optimization: if there are very few candidates, just return a simple score
-        if total_candidates <= 2 {
+        if self.words.len() <= 2 {
             // For 1-2 candidates, any valid guess is fine - just pick from candidates if possible
             return if self.words.contains(&guess) {
                 1.0
@@ -238,56 +296,23 @@ impl Filter {
             };
         }
 
-        // For each possible solution, calculate the pattern we'd get if we guessed 'guess'
-        for candidate in &self.words {
-            let pattern = self.calculate_pattern(guess, candidate);
-            let pattern_key = pattern_to_string(&pattern);
-            *pattern_frequencies.entry(pattern_key).or_insert(0) += 1;
-        }
-
-        // Calculate entropy using the formula: -sum(p(x) * log2(p(x)))
-        let mut entropy = 0.0;
-        for (_pattern, count) in pattern_frequencies {
-            let probability = count as f64 / total_candidates as f64;
-            entropy -= probability * probability.log2();
-        }
-
-        entropy
+        let candidates: Vec<[u8; 5]> = self.words.iter().map(|w| word_bytes(w)).collect();
+        entropy_for(&word_bytes(guess), &candidates)
     }
 
     /// Calculates the feedback pattern we would get if we guessed 'guess' and
     /// the secret word was 'candidate'.
     pub fn calculate_pattern(&self, guess: &str, candidate: &str) -> Pattern {
-        let guess_chars: Vec<char> = guess.chars().collect();
-        let candidate_chars: Vec<char> = candidate.chars().collect();
+        let mut code = pattern_code(&word_bytes(guess), &word_bytes(candidate));
         let mut pattern = [Feedback::Absent; 5];
-
-        // First pass: Mark correct positions
-        let mut used_candidate_positions = [false; 5];
-
-        for i in 0..5 {
-            if guess_chars[i] == candidate_chars[i] {
-                pattern[i] = Feedback::Correct;
-                used_candidate_positions[i] = true;
-            }
+        for slot in pattern.iter_mut().rev() {
+            *slot = match code % 3 {
+                2 => Feedback::Correct,
+                1 => Feedback::Present,
+                _ => Feedback::Absent,
+            };
+            code /= 3;
         }
-
-        // Second pass: Mark present but wrong positions
-        for i in 0..5 {
-            if pattern[i] == Feedback::Correct {
-                continue; // Already marked as correct
-            }
-
-            // Check if the character appears elsewhere in the candidate
-            for j in 0..5 {
-                if !used_candidate_positions[j] && guess_chars[i] == candidate_chars[j] {
-                    pattern[i] = Feedback::Present;
-                    used_candidate_positions[j] = true;
-                    break;
-                }
-            }
-        }
-
         pattern
     }
 }
@@ -325,7 +350,6 @@ impl Filter {
     pub fn set_use_solution_words_only(&mut self, use_solution_words_only: bool) {
         if self.use_solution_words_only != use_solution_words_only {
             self.use_solution_words_only = use_solution_words_only;
-            self.reset_words();
             self.rebuild_from_info();
         }
     }
@@ -338,8 +362,8 @@ impl Filter {
     /// Add a single piece of information and apply its filter
     pub fn add_info(&mut self, info: Info) {
         if !self.info.contains(&info) {
-            self.info.insert(info.clone());
             self.apply_single_info(&info);
+            self.info.insert(info);
         }
     }
 
@@ -379,10 +403,11 @@ impl Filter {
     /// Reset to initial state with all words and reapply all info
     pub fn rebuild_from_info(&mut self) {
         self.reset_words();
-        let info_clone = self.info.clone();
-        for info in &info_clone {
-            self.apply_single_info(info);
+        let info = std::mem::take(&mut self.info);
+        for item in &info {
+            self.apply_single_info(item);
         }
+        self.info = info;
     }
 }
 
@@ -555,6 +580,34 @@ mod tests {
         let pattern4 = filter.calculate_pattern("speed", "steep");
         // First 's' is correct, 'p' is in wrong position, one 'e' is correct, other 'e' wrong position
         assert_eq!(pattern4, [Correct, Present, Correct, Correct, Absent]);
+    }
+
+    #[test]
+    fn test_precomputed_first_guesses_are_current() {
+        for (solution_only, filter) in [
+            (true, Filter::new_with_solution_words()),
+            (false, Filter::new_with_words(WORDS.to_vec())),
+        ] {
+            let (word, entropy) = filter.recommend_guess_from_candidates();
+            let (expected_word, expected_entropy) = best_first_guess(solution_only);
+            assert_eq!(word, expected_word);
+            assert!((entropy - expected_entropy).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_pattern_code_matches_game_rules() {
+        use Feedback::*;
+        let filter = create_test_filter(vec![]);
+        // Duplicate letters: only as many yellows/greens as the answer has.
+        assert_eq!(
+            filter.calculate_pattern("eerie", "there"),
+            [Present, Absent, Present, Absent, Correct]
+        );
+        assert_eq!(
+            filter.calculate_pattern("lolly", "hello"),
+            [Absent, Present, Correct, Correct, Absent]
+        );
     }
 
     #[test]
