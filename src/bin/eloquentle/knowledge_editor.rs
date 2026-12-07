@@ -15,10 +15,10 @@
 use crossterm::event::KeyCode;
 use eloquentle::{filter::Filter, info::Info};
 use ratatui::{
-    layout::{Alignment, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
 
 /// On-screen keyboard layout used for display and arrow-key navigation.
@@ -151,6 +151,9 @@ impl KnowledgeEditor {
         self.selected = keys[new_col] as char;
     }
 
+    /// Draws the editor over `area`: a workspace with the interactive parts
+    /// and a separate help panel. The help sits to the right when there is
+    /// room, otherwise below in a compact form.
     pub fn render(&self, f: &mut ratatui::Frame, area: Rect) {
         let mut lines = vec![Line::from("")];
         lines.extend(self.keyboard_lines());
@@ -158,21 +161,48 @@ impl KnowledgeEditor {
         lines.extend(self.selected_letter_lines());
         lines.push(Line::from(""));
         lines.extend(self.summary_lines());
-        lines.push(Line::from(""));
-        lines.extend(help_lines());
 
-        let editor = Paragraph::new(lines)
+        let side_by_side = area.width >= SIDEBAR_WIDTH + MIN_WORKSPACE_WIDTH;
+        let help = help_lines(!side_by_side);
+        let chunks = if side_by_side {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(0), Constraint::Length(SIDEBAR_WIDTH)])
+                .split(area)
+        } else {
+            // Workspace sized to its content so the help sits right below it.
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(lines.len() as u16 + 3),
+                    Constraint::Length(help.len() as u16 + 2),
+                    Constraint::Min(0),
+                ])
+                .split(area)
+        };
+
+        let workspace = Paragraph::new(lines)
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false })
             .block(
                 Block::default()
-                    .title(" Knowledge ")
+                    .title(" Edit knowledge ")
+                    .title_style(Style::default().add_modifier(Modifier::BOLD))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Yellow)),
             );
 
+        let sidebar = Paragraph::new(help).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(" Help ")
+                .padding(Padding::horizontal(1))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+
         f.render_widget(Clear, area);
-        f.render_widget(editor, area);
+        f.render_widget(workspace, chunks[0]);
+        f.render_widget(sidebar, chunks[1]);
     }
 
     /// QWERTY keyboard coloured by what is known, with the selection marked.
@@ -288,23 +318,86 @@ impl KnowledgeEditor {
     }
 }
 
-fn help_lines() -> Vec<Line<'static>> {
+/// Width of the help sidebar, including its border and padding.
+const SIDEBAR_WIDTH: u16 = 30;
+/// Narrowest workspace that fits the on-screen keyboard, including border.
+const MIN_WORKSPACE_WIDTH: u16 = 34;
+
+/// Explanation shown next to (or, if `compact`, below) the workspace.
+fn help_lines(compact: bool) -> Vec<Line<'static>> {
     let key = |k: &'static str| Span::styled(k, Style::default().fg(Color::Cyan));
     let text = |t: &'static str| Span::styled(t, Style::default().fg(Color::Gray));
+    let heading = |t: &'static str| {
+        Line::styled(
+            t,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let tile = |label: &'static str, status| Span::styled(label, status_style(status));
+
+    if compact {
+        return vec![
+            Line::from(text("Pick a letter, then mark its spots.")),
+            Line::from(vec![
+                key("a-z"),
+                text(" letter  "),
+                key("1-5"),
+                text(" green→yellow→off"),
+            ]),
+            Line::from(vec![
+                key("0"),
+                text(" not in word  "),
+                key("⌫"),
+                text(" forget letter"),
+            ]),
+            Line::from(vec![
+                tile(" R ", LetterStatus::Correct),
+                text(" right spot  "),
+                tile(" ✗ ", LetterStatus::Present),
+                text(" wrong spot"),
+            ]),
+            Line::from(vec![
+                key("Enter"),
+                text(" apply  "),
+                key("Esc"),
+                text(" cancel"),
+            ]),
+        ];
+    }
+
     vec![
+        heading("How it works"),
+        Line::from(text("Pick a letter, then mark")),
+        Line::from(text("where it is (or isn't).")),
+        Line::from(text("Changes apply on Enter.")),
+        Line::from(""),
+        heading("Keys"),
+        Line::from(vec![key("a-z  "), text(" pick a letter")]),
+        Line::from(vec![key("1-5  "), text(" cycle a position:")]),
+        Line::from(text("       green→yellow→off")),
+        Line::from(vec![key("0    "), text(" not in word")]),
+        Line::from(vec![key("⌫    "), text(" forget letter")]),
+        Line::from(vec![key("Enter"), text(" apply")]),
+        Line::from(vec![key("Esc  "), text(" cancel")]),
+        Line::from(""),
+        heading("Legend"),
         Line::from(vec![
-            key("a-z"),
-            text(" pick letter  "),
-            key("0"),
-            text(" gray"),
+            tile(" R ", LetterStatus::Correct),
+            text(" right spot"),
         ]),
-        Line::from(vec![key("1-5"), text(" green → yellow → clear")]),
-        Line::from(vec![key("⌫"), text(" forget letter")]),
         Line::from(vec![
-            key("Enter"),
-            text(" apply  "),
-            key("Esc"),
-            text(" cancel"),
+            tile(" ✗ ", LetterStatus::Present),
+            text(" in word, not here"),
+        ]),
+        Line::from(vec![
+            tile(" S ", LetterStatus::Absent),
+            text(" not in word"),
+        ]),
+        Line::from(vec![
+            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+            text(" unknown"),
         ]),
     ]
 }
