@@ -32,13 +32,27 @@ The built executable will be located at `target/release/eloquentle`.
 ```
 
 ### How to Use
-1. Start with the recommended first word guess
-2. Enter the feedback from the actual Wordle game:
-   - Green letter (correct position): Enter the letter in uppercase
-   - Yellow letter (wrong position): Enter the letter in lowercase
-   - Gray letter (not in word): Enter a dot (.)
-3. Get the next best guess recommendation
-4. Repeat until you solve the puzzle
+1. Play the recommended guess in Wordle.
+2. Press `f` and type the colours Wordle showed: `g` green, `y` yellow,
+   `n` gray, then `Enter`. Played a different word? Press `Tab`, type it,
+   and continue with the colours.
+3. The next best guess is computed in the background. Repeat until solved.
+
+Keys on the main screen: `f` feedback · `m` knowledge · `s` toggle solution
+words / full dictionary · `r` reset · `q` quit.
+
+### Editing knowledge
+Press `m` to open the knowledge editor, e.g. to enter facts from a game you
+started elsewhere or to fix a mistake. Changes go into a draft; the
+candidate count updates live.
+
+| Key | Action |
+|---|---|
+| `a`–`z`, arrows | select a letter on the keyboard |
+| `1`–`5` | cycle the letter at that position: green → yellow → clear |
+| `0` | toggle gray (not in the word) |
+| `Backspace` | forget everything about the letter |
+| `Enter` / `Esc` | apply / discard the draft |
 
 ## Project Structure
 
@@ -48,7 +62,7 @@ The built executable will be located at `target/release/eloquentle`.
   - `info.rs` - Information representation
   - `ranking.rs` - Word ranking strategies
   - `words.rs` - Word list management
-- `bin/` - Terminal UI application
+- `bin/eloquentle/` - Terminal UI application (`knowledge_editor.rs` holds the knowledge editor)
 - `word-bank.csv` - Complete dictionary of valid words
 - `valid-words.csv` - Possible solution words
 

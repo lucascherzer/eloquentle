@@ -367,6 +367,28 @@ impl Filter {
         }
     }
 
+    /// Remove a piece of information and recompute the candidate list.
+    /// Returns true if the information was present.
+    pub fn remove_info(&mut self, info: &Info) -> bool {
+        let removed = self.info.remove(info);
+        if removed {
+            self.rebuild_from_info();
+        }
+        removed
+    }
+
+    /// Remove every piece of information matching `predicate` and recompute
+    /// the candidate list once. Returns how many were removed.
+    pub fn remove_info_where(&mut self, mut predicate: impl FnMut(&Info) -> bool) -> usize {
+        let before = self.info.len();
+        self.info.retain(|info| !predicate(info));
+        let removed = before - self.info.len();
+        if removed > 0 {
+            self.rebuild_from_info();
+        }
+        removed
+    }
+
     /// Add multiple pieces of information and apply their filters
     pub fn add_info_set(&mut self, info_set: &HashSet<Info>) {
         for info in info_set {
@@ -608,6 +630,24 @@ mod tests {
             filter.calculate_pattern("lolly", "hello"),
             [Absent, Present, Correct, Correct, Absent]
         );
+    }
+
+    #[test]
+    fn test_remove_info_restores_candidates() {
+        let mut filter = Filter::new_with_solution_words();
+        let all = filter.remaining_count();
+        filter.add_info(Info::Not('a'));
+        let without_a = filter.remaining_count();
+        filter.add_info(Info::Correct('b', 0));
+        assert!(filter.remaining_count() < without_a);
+
+        assert!(filter.remove_info(&Info::Correct('b', 0)));
+        assert_eq!(filter.remaining_count(), without_a);
+        assert!(!filter.remove_info(&Info::Correct('b', 0)));
+
+        assert_eq!(filter.remove_info_where(|i| matches!(i, Info::Not(_))), 1);
+        assert_eq!(filter.remaining_count(), all);
+        assert!(filter.get_info().is_empty());
     }
 
     #[test]
